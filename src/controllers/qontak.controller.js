@@ -4,8 +4,10 @@ const {
 } = require("../integration/qontak/qontak.integration");
 const {
   verifyUserPhone,
+  verifyLoginDeviceViaWhatsApp,
   requestPasswordResetByPhone,
 } = require("../services/auth.service");
+const { LOGIN_VERIFICATION_KEYWORD } = require("../lib/loginDeviceChallenge");
 const { badRequest, successRequest } = require("../utils/responseReuest");
 
 
@@ -17,6 +19,10 @@ const success_message = `Yey, akun *Crisbro* kamu sudah aktif! 🎉\nSekarang ka
 const RESET_PASSWORD_KEYWORD = "RESET PASSWORD CRISBRO";
 
 const reset_failed_message = `Reset password akun *Crisbro* kamu belum berhasil. ❌\nNomor WhatsApp ini belum terdaftar atau akunnya belum aktif.\nSilahkan hubungi Admin *Crisbro*.`;
+
+const login_verify_failed_message = `Verifikasi login akun *Crisbro* kamu belum berhasil atau sudah kedaluwarsa. ❌\nDimohon untuk tidak merubah format pesan sebelum dikirim, lalu coba login ulang di aplikasi *Crisbro*.`;
+
+const login_verify_success_message = `Verifikasi login akun *Crisbro* berhasil! ✅\nSesi pada perangkat lama telah dikeluarkan. Silakan kembali ke aplikasi *Crisbro* di perangkat baru kamu.`;
 
 function resetPasswordMessage({ resetUrl, expiresAt }) {
   const expiryText = new Intl.DateTimeFormat("id-ID", {
@@ -56,6 +62,33 @@ async function replyResetPasswordLink({ res, room_id, phone }) {
   return successRequest({ res, code: 200, data: null });
 }
 
+async function handleLoginDeviceVerification({ res, room_id, phone, noRef }) {
+  let verified = null;
+
+  try {
+    verified = await verifyLoginDeviceViaWhatsApp({ raw_phone: phone, noRef });
+  } catch (error) {
+    safeLogger.error("controllers.qontak.controller:login_verify", error);
+  }
+
+  if (!verified) {
+    await sendBotMessageSafely({ room_id, text: login_verify_failed_message });
+    safeLogger.info("login_device_verification.rejected");
+    return successRequest({
+      res,
+      code: 200,
+      data: null,
+      message: "Webhook received; login device verification failed",
+    });
+  }
+
+  await sendBotMessageSafely({ room_id, text: login_verify_success_message });
+  safeLogger.info("login_device_verification.completed", {
+    user_id: verified.user_id,
+  });
+  return successRequest({ res, code: 200, data: null });
+}
+
 async function receiveQontakMessageInteraction(req, res) {
   const payload = req.body;
 
@@ -92,6 +125,13 @@ async function receiveQontakMessageInteraction(req, res) {
 
     if (identifier[0].trim().toUpperCase() === RESET_PASSWORD_KEYWORD)
       return replyResetPasswordLink({ res, room_id, phone });
+
+    if (identifier[0].trim().toUpperCase() === LOGIN_VERIFICATION_KEYWORD) {
+      const noRef = identifier[2]?.startsWith("No.ref:")
+        ? identifier[2].slice(7).trim()
+        : undefined;
+      return handleLoginDeviceVerification({ res, room_id, phone, noRef });
+    }
 
     // Loloskan apabila bukan aktivasi crisbro
     if (identifier[0] !== "AKTIVASI CRISBRO")

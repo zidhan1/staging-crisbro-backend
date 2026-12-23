@@ -18,6 +18,7 @@ const {
   sendUserReferenceCode,
   verifyUserOtp,
   authenticateUser,
+  completeDeviceLogin,
   getUserProfile,
   changeUserPassword,
   requestPasswordReset,
@@ -69,7 +70,9 @@ function handleAuthError(res, error, context) {
   if (
     error instanceof AuthServiceError ||
     error instanceof EmailVerificationError ||
-    (error.expose === true && error.code?.startsWith("ACTIVATION_"))
+    (error.expose === true &&
+      (error.code?.startsWith("ACTIVATION_") ||
+        error.code?.startsWith("LOGIN_DEVICE_")))
   ) {
     return res.status(error.statusCode).json({
       success: false,
@@ -174,7 +177,23 @@ async function login(req, res) {
     const result = await authenticateUser(req.body ?? {}, {
       userAgent: req.get("user-agent"),
       ipAddress: req.ip,
+      deviceId: req.get("x-device-id") || req.body?.device_id,
     });
+
+    if (result.requires_device_verification) {
+      return res.status(202).json({
+        requires_device_verification: true,
+        message:
+          "Akun Anda sedang aktif di perangkat lain. Kirim pesan konfirmasi ke WhatsApp Crisbro untuk melanjutkan login.",
+        data: {
+          challenge_id: result.challenge_id,
+          challenge_secret: result.challenge_secret,
+          expires_at: result.expires_at,
+          text: result.text,
+        },
+      });
+    }
+
     setSessionCookie(res, result.token, result.expiresAt);
 
     return res.json({
@@ -183,6 +202,34 @@ async function login(req, res) {
     });
   } catch (error) {
     return handleAuthError(res, error, "Login gagal");
+  }
+}
+
+async function completeLoginDeviceVerification(req, res) {
+  try {
+    const result = await completeDeviceLogin(req.body ?? {}, {
+      userAgent: req.get("user-agent"),
+      ipAddress: req.ip,
+      deviceId: req.get("x-device-id") || req.body?.device_id,
+    });
+
+    if (result.status === "pending") {
+      return res.status(202).json({
+        status: "pending",
+        expires_at: result.expires_at,
+        message: "Menunggu konfirmasi pesan WhatsApp dari perangkat Anda.",
+      });
+    }
+
+    setSessionCookie(res, result.token, result.expiresAt);
+
+    return res.json({
+      status: "completed",
+      expiresIn: result.expiresIn,
+      user: serializeAuthUser(result.user),
+    });
+  } catch (error) {
+    return handleAuthError(res, error, "Penyelesaian login perangkat gagal");
   }
 }
 
@@ -314,6 +361,7 @@ module.exports = {
   sendEmailVerification,
   verifyEmail,
   login,
+  completeLoginDeviceVerification,
   logout,
   logoutAllSessions,
   profile,

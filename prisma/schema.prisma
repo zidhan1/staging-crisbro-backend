@@ -47,6 +47,7 @@ model User {
   referrals_made             Referral[]         @relation("Referrer")
   referral_program           ReferralProgram?
   sessions                   Session[]
+  login_device_challenges    LoginDeviceChallenge[]
   push_subscriptions         PushSubscription[]
   bannerClicked              BannerClicked[]
 }
@@ -56,6 +57,7 @@ model Session {
   user_id      String
   token_hash   String   @unique
   expires_at   DateTime
+  device_id    String?
   user_agent   String?
   ip_address   String?
   last_used_at DateTime @default(now())
@@ -63,6 +65,27 @@ model Session {
   user         User     @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
   @@index([user_id])
+  @@index([user_id, device_id])
+  @@index([expires_at])
+}
+
+model LoginDeviceChallenge {
+  challenge_id String    @id @default(uuid())
+  user_id      String
+  phone        String
+  device_id    String
+  code_hash    String    @unique
+  secret_hash  String
+  status       String    @default("pending")
+  user_agent   String?
+  ip_address   String?
+  expires_at   DateTime
+  verified_at  DateTime?
+  created_at   DateTime  @default(now())
+  user         User      @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id, status])
+  @@index([phone, status])
   @@index([expires_at])
 }
 

@@ -8,6 +8,7 @@ const {
 } = require("../lib/sessionPolicy");
 
 const MAX_USER_AGENT_LENGTH = 512;
+const MAX_DEVICE_ID_LENGTH = 128;
 
 function truncate(value, max) {
   return typeof value === "string" && value !== "" ? value.slice(0, max) : null;
@@ -18,6 +19,7 @@ async function createSession({
   role,
   token,
   tokenExpMs,
+  deviceId,
   userAgent,
   ipAddress,
 }) {
@@ -34,10 +36,55 @@ async function createSession({
       user_id: userId,
       token_hash: hashSessionToken(token),
       expires_at: computeSessionExpiry({ role, now, tokenExpMs }),
+      device_id: truncate(
+        typeof deviceId === "string" ? deviceId.trim() : null,
+        MAX_DEVICE_ID_LENGTH,
+      ),
       user_agent: truncate(userAgent, MAX_USER_AGENT_LENGTH),
       ip_address: truncate(ipAddress, 64),
     },
   });
+}
+
+/**
+ * Mengecek apakah user masih memiliki sesi aktif di perangkat lain.
+ * Bila `deviceId` dikirim, pembandingan menggunakan `device_id`;
+ * bila tidak (klien lama), fallback membandingkan `user_agent`.
+ */
+async function hasActiveOtherDeviceSession(
+  userId,
+  { deviceId, userAgent } = {},
+) {
+  if (!userId) return false;
+
+  const activeSessions = await prisma.session.findMany({
+    where: {
+      user_id: userId,
+      expires_at: { gt: new Date() },
+    },
+    select: {
+      session_id: true,
+      device_id: true,
+      user_agent: true,
+    },
+  });
+
+  if (activeSessions.length === 0) return false;
+
+  const normalizedDeviceId = truncate(
+    typeof deviceId === "string" ? deviceId.trim() : null,
+    MAX_DEVICE_ID_LENGTH,
+  );
+  if (normalizedDeviceId) {
+    return activeSessions.some(
+      (session) => session.device_id !== normalizedDeviceId,
+    );
+  }
+
+  const normalizedUserAgent = truncate(userAgent, MAX_USER_AGENT_LENGTH);
+  return activeSessions.some(
+    (session) => (session.user_agent || null) !== normalizedUserAgent,
+  );
 }
 
 /**
@@ -107,6 +154,7 @@ async function revokeUserSessions(userId, client = prisma) {
 
 module.exports = {
   createSession,
+  hasActiveOtherDeviceSession,
   findActiveSession,
   touchSession,
   revokeSession,

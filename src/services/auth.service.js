@@ -1,6 +1,15 @@
 const safeLogger = require("../lib/safeLogger");
 const { createReference, checkReference, activationError } = require("../lib/activationReference");
 const { limitActivation } = require("../lib/activationRateLimit");
+const {
+  normalizeDeviceId,
+  hashLoginCode,
+  hashChallengeSecret,
+  createLoginChallengeTokens,
+  buildLoginVerificationText,
+  limitLoginDevice,
+} = require("../lib/loginDeviceChallenge");
+const { safeEqual } = require("../utils/safeEqual");
 const crypto = require("node:crypto");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
@@ -16,7 +25,11 @@ const {
   createEmailVerificationToken,
   deliverEmailVerificationSafely,
 } = require("./emailVerification.service");
-const { createSession, revokeUserSessions } = require("./session.service");
+const {
+  createSession,
+  hasActiveOtherDeviceSession,
+  revokeUserSessions,
+} = require("./session.service");
 const { findCustomerByPhone, createCustomer } = require("./runchise.service");
 const {
   generateSaleTransactionsFromRunchise,
@@ -400,9 +413,42 @@ function parseLoginIdentity({ email: rawEmail, phone: rawPhone }) {
   return { email, phone, isEmailLogin };
 }
 
+async function issueUserSession(user, { userAgent, ipAddress, deviceId } = {}) {
+  const sessionPolicy = getSessionPolicy(user.role);
+  // `jwtid` acak membuat setiap login menghasilkan token (dan token_hash)
+  // berbeda walau dua login terjadi pada detik yang sama.
+  const token = jwt.sign(
+    { user_id: user.user_id, role: user.role },
+    getJwtSecret(),
+    { expiresIn: sessionPolicy.absoluteExpiresIn, jwtid: crypto.randomUUID() },
+  );
+  const decodedToken = jwt.decode(token);
+  const tokenExpMs =
+    decodedToken && typeof decodedToken.exp === "number"
+      ? decodedToken.exp * 1000
+      : Date.now() + sessionPolicy.idleMs;
+
+  await createSession({
+    userId: user.user_id,
+    role: user.role,
+    token,
+    tokenExpMs,
+    deviceId,
+    userAgent,
+    ipAddress,
+  });
+
+  return {
+    token,
+    expiresAt: new Date(tokenExpMs),
+    expiresIn: sessionPolicy.absoluteExpiresIn,
+    user,
+  };
+}
+
 async function authenticateUser(
-  { email, phone, password },
-  { userAgent, ipAddress } = {},
+  { email, phone, password, device_id },
+  { userAgent, ipAddress, deviceId } = {},
 ) {
   if (typeof password !== "string" || password.trim() === "") {
     throw new AuthServiceError(400, "Password wajib diisi");
@@ -450,34 +496,244 @@ async function authenticateUser(
     ), { code: "ACCOUNT_INACTIVE" });
   }
 
-  const sessionPolicy = getSessionPolicy(user.role);
-  // `jwtid` acak membuat setiap login menghasilkan token (dan token_hash)
-  // berbeda walau dua login terjadi pada detik yang sama.
-  const token = jwt.sign(
-    { user_id: user.user_id, role: user.role },
-    getJwtSecret(),
-    { expiresIn: sessionPolicy.absoluteExpiresIn, jwtid: crypto.randomUUID() },
-  );
-  const decodedToken = jwt.decode(token);
-  const tokenExpMs =
-    decodedToken && typeof decodedToken.exp === "number"
-      ? decodedToken.exp * 1000
-      : Date.now() + sessionPolicy.idleMs;
+  const resolvedDeviceId = normalizeDeviceId(deviceId ?? device_id);
 
-  await createSession({
-    userId: user.user_id,
-    role: user.role,
-    token,
-    tokenExpMs,
+  // Khusus customer dengan nomor telepon: bila akun masih punya sesi aktif di
+  // perangkat lain, tahan login sampai customer mengonfirmasi via WhatsApp Qontak.
+  if (user.role === "customer" && user.phone) {
+    const loggedInElsewhere = await hasActiveOtherDeviceSession(user.user_id, {
+      deviceId: resolvedDeviceId,
+      userAgent,
+    });
+
+    if (loggedInElsewhere) {
+      const normalizedPhone = normalizePhone(user.phone);
+      await limitLoginDevice("issue", [
+        `user:${user.user_id}`,
+        `phone:${normalizedPhone}`,
+      ]);
+
+      const now = new Date();
+      await prisma.loginDeviceChallenge.deleteMany({
+        where: {
+          user_id: user.user_id,
+          OR: [{ status: "pending" }, { expires_at: { lte: now } }],
+        },
+      });
+
+      const tokens = createLoginChallengeTokens(normalizedPhone);
+      const challenge = await prisma.loginDeviceChallenge.create({
+        data: {
+          user_id: user.user_id,
+          phone: normalizedPhone,
+          device_id: resolvedDeviceId,
+          code_hash: tokens.codeHash,
+          secret_hash: tokens.secretHash,
+          status: "pending",
+          user_agent:
+            typeof userAgent === "string" && userAgent !== ""
+              ? userAgent.slice(0, 512)
+              : null,
+          ip_address:
+            typeof ipAddress === "string" && ipAddress !== ""
+              ? ipAddress.slice(0, 64)
+              : null,
+          expires_at: tokens.expiresAt,
+        },
+      });
+
+      return {
+        requires_device_verification: true,
+        challenge_id: challenge.challenge_id,
+        challenge_secret: tokens.secret,
+        expires_at: challenge.expires_at,
+        text: buildLoginVerificationText(tokens.code),
+      };
+    }
+  }
+
+  const sessionResult = await issueUserSession(user, {
     userAgent,
     ipAddress,
+    deviceId: resolvedDeviceId,
   });
 
   return {
-    token,
-    expiresAt: new Date(tokenExpMs),
-    expiresIn: sessionPolicy.absoluteExpiresIn,
-    user,
+    requires_device_verification: false,
+    ...sessionResult,
+  };
+}
+
+/**
+ * Dipanggil dari webhook Qontak saat customer mengirim pesan
+ * `VERIFIKASI LOGIN CRISBRO` beserta `No.ref:<code>`.
+ * Memverifikasi pengirim + kode, menandai challenge terverifikasi,
+ * dan langsung mencabut sesi perangkat lama.
+ */
+async function verifyLoginDeviceViaWhatsApp({ raw_phone, noRef }) {
+  const phone = normalizePhone(raw_phone);
+  const code = typeof noRef === "string" ? noRef.trim() : "";
+  if (!phone || !code) return null;
+
+  await limitLoginDevice("verify", [`phone:${phone}`]);
+
+  const now = new Date();
+  const codeHash = hashLoginCode(code, phone);
+  const challenge = await prisma.loginDeviceChallenge.findFirst({
+    where: {
+      code_hash: codeHash,
+      phone,
+      status: "pending",
+      expires_at: { gt: now },
+    },
+    select: {
+      challenge_id: true,
+      user_id: true,
+    },
+  });
+
+  if (!challenge) return null;
+
+  const verified = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.loginDeviceChallenge.updateMany({
+      where: {
+        challenge_id: challenge.challenge_id,
+        status: "pending",
+        expires_at: { gt: now },
+      },
+      data: {
+        status: "verified",
+        verified_at: now,
+      },
+    });
+    if (count === 0) return false;
+
+    await revokeUserSessions(challenge.user_id, tx);
+    return true;
+  });
+
+  return verified ? challenge : null;
+}
+
+/**
+ * Dipanggil frontend (polling) setelah menerima `requires_device_verification`.
+ * Jika status masih `pending`, mengembalikan `{ status: "pending" }`.
+ * Jika sudah `verified` via WhatsApp Qontak, menandai challenge `consumed`
+ * secara atomik dan menerbitkan sesi/JWT untuk perangkat baru.
+ */
+async function completeDeviceLogin(
+  { challenge_id, challenge_secret, device_id },
+  { userAgent, ipAddress, deviceId } = {},
+) {
+  if (
+    typeof challenge_id !== "string" ||
+    challenge_id.trim() === "" ||
+    typeof challenge_secret !== "string" ||
+    challenge_secret.trim() === ""
+  ) {
+    throw new AuthServiceError(
+      400,
+      "challenge_id dan challenge_secret wajib diisi",
+    );
+  }
+
+  const now = new Date();
+  const challenge = await prisma.loginDeviceChallenge.findUnique({
+    where: { challenge_id: challenge_id.trim() },
+  });
+
+  if (
+    !challenge ||
+    challenge.status === "consumed" ||
+    challenge.expires_at <= now
+  ) {
+    throw Object.assign(
+      new AuthServiceError(
+        400,
+        "Sesi verifikasi login tidak valid atau sudah kedaluwarsa. Silakan login ulang.",
+      ),
+      { code: "LOGIN_CHALLENGE_EXPIRED" },
+    );
+  }
+
+  const providedSecretHash = hashChallengeSecret(challenge_secret.trim());
+  if (!safeEqual(providedSecretHash, challenge.secret_hash)) {
+    throw Object.assign(
+      new AuthServiceError(403, "Kredensial verifikasi login tidak valid"),
+      { code: "LOGIN_CHALLENGE_INVALID" },
+    );
+  }
+
+  const resolvedDeviceId = normalizeDeviceId(deviceId ?? device_id);
+  if (challenge.device_id && resolvedDeviceId !== challenge.device_id) {
+    throw Object.assign(
+      new AuthServiceError(403, "Perangkat tidak cocok dengan permintaan login"),
+      { code: "LOGIN_DEVICE_MISMATCH" },
+    );
+  }
+
+  if (challenge.status === "pending") {
+    return {
+      status: "pending",
+      expires_at: challenge.expires_at,
+    };
+  }
+
+  if (challenge.status !== "verified") {
+    throw Object.assign(
+      new AuthServiceError(
+        400,
+        "Sesi verifikasi login tidak valid atau sudah kedaluwarsa. Silakan login ulang.",
+      ),
+      { code: "LOGIN_CHALLENGE_EXPIRED" },
+    );
+  }
+
+  const { count } = await prisma.loginDeviceChallenge.updateMany({
+    where: {
+      challenge_id: challenge.challenge_id,
+      status: "verified",
+      expires_at: { gt: now },
+    },
+    data: { status: "consumed" },
+  });
+
+  if (count === 0) {
+    throw Object.assign(
+      new AuthServiceError(
+        400,
+        "Sesi verifikasi login sudah digunakan atau kedaluwarsa. Silakan login ulang.",
+      ),
+      { code: "LOGIN_CHALLENGE_EXPIRED" },
+    );
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { user_id: challenge.user_id },
+    include: AUTH_USER_INCLUDE,
+  });
+  if (!user || !require("../lib/accountPolicy").isAccountActive(user)) {
+    throw Object.assign(
+      new AuthServiceError(
+        403,
+        "Akun Anda belum diaktifkan. Hubungi Admin untuk mengaktifkan akun.",
+      ),
+      { code: "ACCOUNT_INACTIVE" },
+    );
+  }
+
+  // Pastikan tidak ada sesi lama tersisa sebelum membuat sesi perangkat baru.
+  await revokeUserSessions(user.user_id);
+
+  const sessionResult = await issueUserSession(user, {
+    userAgent: userAgent || challenge.user_agent,
+    ipAddress: ipAddress || challenge.ip_address,
+    deviceId: challenge.device_id || resolvedDeviceId,
+  });
+
+  return {
+    status: "completed",
+    ...sessionResult,
   };
 }
 
@@ -683,6 +939,8 @@ module.exports = {
   sendUserReferenceCode,
   verifyUserPhone,
   authenticateUser,
+  verifyLoginDeviceViaWhatsApp,
+  completeDeviceLogin,
   getUserProfile,
   changeUserPassword,
   requestPasswordReset,

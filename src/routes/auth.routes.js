@@ -17,6 +17,7 @@ const {
 const {
   register,
   login,
+  completeLoginDeviceVerification,
   logout,
   logoutAllSessions,
   profile,
@@ -36,6 +37,7 @@ router.post("/register", authIpLimiter, register);
 
 // ===================== LOGIN =====================
 router.post("/login", authIpLimiter, loginAccountLimiter, login);
+router.post("/login/complete", authIpLimiter, completeLoginDeviceVerification);
 
 // ==================== SEND OTP ====================
 router.post("/send-otp", authIpLimiter, auth, sendOnlyOtpCode);
